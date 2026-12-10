@@ -1,0 +1,9 @@
+build/
+install/
+log/
+mowing_logs/
+__pycache__/
+*.pyc
+*.pyo
+.vscode/
+.idea/

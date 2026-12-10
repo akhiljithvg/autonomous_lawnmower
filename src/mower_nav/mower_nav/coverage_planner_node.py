@@ -1,0 +1,636 @@
+from collections import deque
+import json
+import math
+import os
+import time
+import numpy as np
+import rclpy
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from geometry_msgs.msg import PoseStamped, Twist
+from nav_msgs.msg import OccupancyGrid, Path
+from nav2_msgs.action import NavigateToPose
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import Bool, String
+import tf2_ros
+
+
+def normalize_angle(angle: float) -> float:
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+class CoveragePlannerNode(Node):
+    """Collision-free, recorded full-coverage planner:
+
+    1. WALL_FOLLOW: Perimeter edge pass (blade ON) that maps the entire yard and obstacles.
+    2. BCD Side-to-Side Sweeps: Non-overlapping monotone cells ordered South -> North with
+       safety_radius=0.40m (clear of mower corner radius & Nav2 inflation).
+    3. Coverage Recording & Cleanup Pass: Continuously records mowed 0.10m cells in _cov_grid,
+       detects any missed unmowed pockets after the main pass, and automatically mows them.
+       Publishes /coverage_status and writes ~/mower_ws/mowing_logs/coverage_record.json.
+    """
+
+    def __init__(self):
+        super().__init__('coverage_planner_node')
+        self.declare_parameter('min_x', -4.55)
+        self.declare_parameter('max_x', 4.55)
+        self.declare_parameter('min_y', -4.55)
+        self.declare_parameter('max_y', 4.55)
+        self.declare_parameter('blade_width', 0.40)
+        self.declare_parameter('lane_step', 0.36)
+        self.declare_parameter('safety_radius', 0.40)
+        self.declare_parameter('min_stripe_length', 0.40)
+        self.declare_parameter('grid_res', 0.10)
+        self.declare_parameter('log_dir', os.path.expanduser('~/mower_ws/mowing_logs'))
+
+        map_qos = QoSProfile(
+            depth=1,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            reliability=ReliabilityPolicy.RELIABLE,
+        )
+        self._map_sub = self.create_subscription(OccupancyGrid, '/map', self._map_cb, map_qos)
+        self._scan_sub = self.create_subscription(LaserScan, '/scan', self._scan_cb, 10)
+        self._cmd_pub = self.create_publisher(Twist, '/cmd_vel_nav', 10)
+        self._blade_enable_pub = self.create_publisher(Bool, '/mowing_blade_enable', 10)
+        self._status_pub = self.create_publisher(String, '/coverage_status', 10)
+        self._plan_pub = self.create_publisher(Path, '/coverage_plan', map_qos)
+
+        self._nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
+        self._tf_buffer = tf2_ros.Buffer()
+        self._tf_listener = tf2_ros.TransformListener(self._tf_buffer, self)
+
+        self._min_x = float(self.get_parameter('min_x').value)
+        self._max_x = float(self.get_parameter('max_x').value)
+        self._min_y = float(self.get_parameter('min_y').value)
+        self._max_y = float(self.get_parameter('max_y').value)
+        self._grid_res = float(self.get_parameter('grid_res').value)
+        self._gw = int(math.ceil((self._max_x - self._min_x) / self._grid_res))
+        self._gh = int(math.ceil((self._max_y - self._min_y) / self._grid_res))
+        # Coverage memory grid: 0 = unmowed free, 1 = mowed, 2 = obstacle
+        self._cov_grid = np.zeros((self._gh, self._gw), dtype=np.uint8)
+
+        self._latest_map: OccupancyGrid | None = None
+        self._inflated_grid: np.ndarray | None = None
+        self._latest_scan: LaserScan | None = None
+
+        # State machine: WAIT_READY -> APPROACH_WALL -> WALL_FOLLOW -> TRANSIT -> SWEEP_STRIPE -> U_TURN -> DONE
+        self._state = 'WAIT_READY'
+        self._wall_entry_xy: tuple[float, float] | None = None
+        self._wall_dist_traveled = 0.0
+        self._prev_xy: tuple[float, float] | None = None
+
+        self._cells: list[list[tuple[float, float, float, bool]]] = []
+        self._cell_idx = 0
+        self._stripe_idx = 0
+        self._cleanup_round = 0
+        self._failed_stripes: list[tuple[float, float]] = []
+
+        self._uturn_target_yaw = math.pi
+        self._uturn_turn_sign = 1.0
+        self._uturn_start_time = 0.0
+
+        self._transit_active = False
+        self._transit_goal_handle = None
+        self._transit_start_time = 0.0
+        self._transit_target_xy: tuple[float, float] | None = None
+
+        # Mission recording buffer
+        self._mission_start_wall = time.time()
+        self._total_distance_m = 0.0
+        self._mowed_distance_m = 0.0
+        self._trajectory_log: list[dict] = []
+        self._last_log_xy: tuple[float, float] | None = None
+
+        self.create_timer(0.05, self._control_loop)  # 20 Hz
+        self.create_timer(1.0, self._publish_status)
+
+    def _map_cb(self, msg: OccupancyGrid):
+        self._latest_map = msg
+        self._inflated_grid = self._build_inflated_grid(msg)
+        self._sync_obstacles_to_cov_grid(msg, self._inflated_grid)
+
+    def _scan_cb(self, msg: LaserScan):
+        self._latest_scan = msg
+
+    def _build_inflated_grid(self, grid_msg: OccupancyGrid) -> np.ndarray:
+        h = grid_msg.info.height
+        w = grid_msg.info.width
+        res = grid_msg.info.resolution
+        data = np.array(grid_msg.data, dtype=np.int16).reshape((h, w))
+        obs = data > 50
+
+        safety = float(self.get_parameter('safety_radius').value)
+        r_cells = max(1, int(math.ceil(safety / res)))
+        inflated = obs.copy()
+        for dy in range(-r_cells, r_cells + 1):
+            for dx in range(-r_cells, r_cells + 1):
+                if dx * dx + dy * dy > r_cells * r_cells:
+                    continue
+                sy0, sy1 = max(0, -dy), min(h, h - dy)
+                dy0, dy1 = max(0, dy), min(h, h + dy)
+                sx0, sx1 = max(0, -dx), min(w, w - dx)
+                dx0, dx1 = max(0, dx), min(w, w + dx)
+                inflated[dy0:dy1, dx0:dx1] |= obs[sy0:sy1, sx0:sx1]
+        return inflated
+
+    def _sync_obstacles_to_cov_grid(self, grid_msg: OccupancyGrid, inflated: np.ndarray):
+        h, w = inflated.shape
+        res = grid_msg.info.resolution
+        ox = grid_msg.info.origin.position.x
+        oy = grid_msg.info.origin.position.y
+        for gy in range(self._gh):
+            wy = self._min_y + (gy + 0.5) * self._grid_res
+            mr = int(math.floor((wy - oy) / res))
+            if mr < 0 or mr >= h:
+                continue
+            for gx in range(self._gw):
+                wx = self._min_x + (gx + 0.5) * self._grid_res
+                mc = int(math.floor((wx - ox) / res))
+                if 0 <= mc < w and inflated[mr, mc]:
+                    self._cov_grid[gy, gx] = 2
+
+    def _is_free_world(self, x: float, y: float) -> bool:
+        if self._latest_map is None or self._inflated_grid is None:
+            return True
+        info = self._latest_map.info
+        col = int(math.floor((x - info.origin.position.x) / info.resolution))
+        row = int(math.floor((y - info.origin.position.y) / info.resolution))
+        if row < 0 or row >= info.height or col < 0 or col >= info.width:
+            return True
+        return not bool(self._inflated_grid[row, col])
+
+    def _mark_mowed(self, x: float, y: float):
+        blade_r = float(self.get_parameter('blade_width').value) * 0.5
+        r_cells = int(math.ceil(blade_r / self._grid_res))
+        cx = int(math.floor((x - self._min_x) / self._grid_res))
+        cy = int(math.floor((y - self._min_y) / self._grid_res))
+        for dy in range(-r_cells, r_cells + 1):
+            for dx in range(-r_cells, r_cells + 1):
+                if dx * dx + dy * dy > r_cells * r_cells:
+                    continue
+                ny, nx = cy + dy, cx + dx
+                if 0 <= ny < self._gh and 0 <= nx < self._gw:
+                    if self._cov_grid[ny, nx] == 0:
+                        self._cov_grid[ny, nx] = 1
+
+    def _record_sample(self, rx: float, ry: float, yaw: float, blade_on: bool):
+        if self._last_log_xy is None or math.hypot(rx - self._last_log_xy[0], ry - self._last_log_xy[1]) >= 0.20:
+            self._last_log_xy = (rx, ry)
+            self._trajectory_log.append({
+                't': round(time.time() - self._mission_start_wall, 2),
+                'x': round(rx, 3),
+                'y': round(ry, 3),
+                'yaw': round(yaw, 3),
+                'state': self._state,
+                'blade': blade_on,
+            })
+
+    def _save_mission_record(self):
+        log_dir = str(self.get_parameter('log_dir').value)
+        os.makedirs(log_dir, exist_ok=True)
+        reachable = int(np.sum(self._cov_grid != 2))
+        mowed = int(np.sum(self._cov_grid == 1))
+        unmowed = int(np.sum(self._cov_grid == 0))
+        cell_area = self._grid_res * self._grid_res
+        record = {
+            'duration_sec': round(time.time() - self._mission_start_wall, 2),
+            'total_distance_m': round(self._total_distance_m, 2),
+            'mowed_distance_m': round(self._mowed_distance_m, 2),
+            'coverage_percent': round(100.0 * mowed / max(1, reachable), 2),
+            'mowed_area_m2': round(mowed * cell_area, 2),
+            'reachable_area_m2': round(reachable * cell_area, 2),
+            'unmowed_cells': unmowed,
+            'cleanup_rounds': self._cleanup_round,
+            'trajectory': self._trajectory_log,
+        }
+        out_path = os.path.join(log_dir, 'coverage_record.json')
+        with open(out_path, 'w', encoding='utf-8') as f:
+            json.dump(record, f, indent=2)
+        self.get_logger().info(
+            f'[RECORDED] Saved mission log to {out_path} '
+            f'({record["coverage_percent"]}% covered, {record["mowed_area_m2"]} m^2 mowed).'
+        )
+
+    def _publish_status(self):
+        reachable = int(np.sum(self._cov_grid != 2))
+        mowed = int(np.sum(self._cov_grid == 1))
+        pct = 100.0 * mowed / max(1, reachable)
+        msg = String()
+        msg.data = json.dumps({
+            'state': self._state,
+            'coverage_percent': round(pct, 1),
+            'mowed_cells': mowed,
+            'reachable_cells': reachable,
+            'total_distance_m': round(self._total_distance_m, 2),
+        })
+        self._status_pub.publish(msg)
+        if self._state not in ('WAIT_READY', 'DONE'):
+            self.get_logger().info(f'[{self._state}] Recorded coverage: {pct:.1f}% ({mowed}/{reachable} cells)')
+
+    def _get_robot_pose(self) -> tuple[float, float, float] | None:
+        try:
+            tf = self._tf_buffer.lookup_transform('map', 'base_footprint', rclpy.time.Time())
+            q = tf.transform.rotation
+            yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+            return (tf.transform.translation.x, tf.transform.translation.y, yaw)
+        except tf2_ros.TransformException:
+            return None
+
+    def _sector_min(self, min_ang: float, max_ang: float) -> float:
+        if self._latest_scan is None:
+            return 10.0
+        scan = self._latest_scan
+        best = scan.range_max
+        ang = scan.angle_min
+        for r in scan.ranges:
+            a = normalize_angle(ang)
+            if min_ang <= a <= max_ang:
+                if scan.range_min <= r <= scan.range_max and math.isfinite(r):
+                    if r < best:
+                        best = r
+            ang += scan.angle_increment
+        return best
+
+    def _set_blade_enable(self, enabled: bool):
+        msg = Bool()
+        msg.data = enabled
+        self._blade_enable_pub.publish(msg)
+
+    def _publish_cmd(self, vx: float, wz: float):
+        msg = Twist()
+        msg.linear.x = float(vx)
+        msg.angular.z = float(wz)
+        self._cmd_pub.publish(msg)
+
+    def _extract_free_intervals(
+        self, y: float, min_x: float, max_x: float, only_unmowed: bool = False
+    ) -> list[tuple[float, float]]:
+        step = self._grid_res if only_unmowed else (self._latest_map.info.resolution if self._latest_map else 0.05)
+        min_len = float(self.get_parameter('min_stripe_length').value)
+        intervals: list[tuple[float, float]] = []
+
+        x = min_x
+        in_free = False
+        start_x = min_x
+        while x <= max_x + 1e-6:
+            free = self._is_free_world(x, y)
+            if free and only_unmowed:
+                cx = int(math.floor((x - self._min_x) / self._grid_res))
+                cy = int(math.floor((y - self._min_y) / self._grid_res))
+                if 0 <= cy < self._gh and 0 <= cx < self._gw:
+                    free = (self._cov_grid[cy, cx] == 0)
+            if free and not in_free:
+                start_x = x
+                in_free = True
+            elif not free and in_free:
+                if (x - step) - start_x >= min_len:
+                    intervals.append((start_x, x - step))
+                in_free = False
+            x += step
+
+        if in_free and (max_x - start_x) >= min_len:
+            intervals.append((start_x, max_x))
+        return intervals
+
+    def _build_side_to_side_area_plan(self, only_unmowed: bool = False):
+        """Decompose free (or remaining unmowed) space into monotone areas ordered South -> North."""
+        step_y = float(self.get_parameter('lane_step').value)
+        in_min_x = self._min_x + 0.34
+        in_max_x = self._max_x - 0.34
+        in_min_y = self._min_y + 0.34
+        in_max_y = self._max_y - 0.34
+
+        completed: list[list[tuple[float, float, float]]] = []
+        active: list[list[tuple[float, float, float]]] = []
+
+        y = in_min_y
+        while y <= in_max_y + 1e-6:
+            intervals = self._extract_free_intervals(y, in_min_x, in_max_x, only_unmowed=only_unmowed)
+            if not active:
+                active = [[(y, x0, x1)] for (x0, x1) in intervals]
+                y += step_y
+                continue
+
+            prev_matches: dict[int, list[int]] = {i: [] for i in range(len(active))}
+            curr_matches: dict[int, list[int]] = {j: [] for j in range(len(intervals))}
+            for i, cell in enumerate(active):
+                _, px0, px1 = cell[-1]
+                for j, (cx0, cx1) in enumerate(intervals):
+                    if min(px1, cx1) - max(px0, cx0) > 0.15:
+                        prev_matches[i].append(j)
+                        curr_matches[j].append(i)
+
+            next_active: list[list[tuple[float, float, float]]] = []
+            used_curr = set()
+            for i, cell in enumerate(active):
+                mj = prev_matches[i]
+                if len(mj) == 1 and len(curr_matches[mj[0]]) == 1:
+                    j = mj[0]
+                    cell.append((y, intervals[j][0], intervals[j][1]))
+                    next_active.append(cell)
+                    used_curr.add(j)
+                else:
+                    completed.append(cell)
+
+            for j, (cx0, cx1) in enumerate(intervals):
+                if j not in used_curr:
+                    next_active.append([(y, cx0, cx1)])
+
+            active = next_active
+            y += step_y
+
+        completed.extend(active)
+        raw_cells = [c for c in completed if len(c) > 0]
+        raw_cells.sort(key=lambda c: (c[0][0], c[0][1]))
+
+        self._cells = []
+        path_msg = Path()
+        path_msg.header.frame_id = 'map'
+        path_msg.header.stamp = self.get_clock().now().to_msg()
+
+        for cell in raw_cells:
+            oriented: list[tuple[float, float, float, bool]] = []
+            go_right = True
+            for sy, sx0, sx1 in cell:
+                # Filter out stripes whose start already failed repeatedly
+                if any(math.hypot(sx0 - fx, sy - fy) < 0.35 for fx, fy in self._failed_stripes):
+                    continue
+                oriented.append((sy, sx0, sx1, go_right))
+                yaw = 0.0 if go_right else math.pi
+                for px in ((sx0, sx1) if go_right else (sx1, sx0)):
+                    p = PoseStamped()
+                    p.header = path_msg.header
+                    p.pose.position.x = float(px)
+                    p.pose.position.y = float(sy)
+                    p.pose.orientation.z = math.sin(yaw / 2.0)
+                    p.pose.orientation.w = math.cos(yaw / 2.0)
+                    path_msg.poses.append(p)
+                go_right = not go_right
+            if oriented:
+                self._cells.append(oriented)
+
+        self._plan_pub.publish(path_msg)
+        self._cell_idx = 0
+        self._stripe_idx = 0
+        total_stripes = sum(len(c) for c in self._cells)
+        label = f'CLEANUP ROUND {self._cleanup_round}' if only_unmowed else 'MAIN PLAN'
+        self.get_logger().info(f'[{label}] {len(self._cells)} areas, {total_stripes} stripes.')
+
+    def _finish_or_cleanup(self):
+        # Audit recorded coverage grid for any missed unmowed pockets
+        if self._cleanup_round < 2:
+            self._cleanup_round += 1
+            self._build_side_to_side_area_plan(only_unmowed=True)
+            if self._cells:
+                self.get_logger().info(
+                    f'[CLEANUP {self._cleanup_round}] Found {len(self._cells)} missed pockets; mowing them now.'
+                )
+                self._start_transit_to_current_stripe()
+                return
+
+        self._state = 'DONE'
+        self._set_blade_enable(False)
+        self._publish_cmd(0.0, 0.0)
+        self._save_mission_record()
+        self.get_logger().info('Mowing complete! All reachable areas covered and recorded.')
+
+    def _start_transit_to_current_stripe(self):
+        if self._cell_idx >= len(self._cells):
+            self._finish_or_cleanup()
+            return
+
+        sy, sx0, sx1, go_right = self._cells[self._cell_idx][self._stripe_idx]
+        tx = sx0 if go_right else sx1
+        ty = sy
+        tyaw = 0.0 if go_right else math.pi
+
+        pose = self._get_robot_pose()
+        if pose is not None and math.hypot(pose[0] - tx, pose[1] - ty) < 0.45:
+            self._state = 'SWEEP_STRIPE'
+            return
+
+        self._state = 'TRANSIT'
+        self._set_blade_enable(False)
+        self._transit_active = True
+        self._transit_target_xy = (tx, ty)
+        self._transit_start_time = self.get_clock().now().nanoseconds * 1e-9
+
+        goal = NavigateToPose.Goal()
+        goal.pose.header.frame_id = 'map'
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        goal.pose.pose.position.x = float(tx)
+        goal.pose.pose.position.y = float(ty)
+        goal.pose.pose.orientation.z = math.sin(tyaw / 2.0)
+        goal.pose.pose.orientation.w = math.cos(tyaw / 2.0)
+
+        self.get_logger().info(
+            f'[AREA {self._cell_idx + 1}/{len(self._cells)}] Transiting (blade OFF) to ({tx:.2f}, {ty:.2f}).'
+        )
+        future = self._nav_client.send_goal_async(goal)
+        future.add_done_callback(self._transit_goal_cb)
+
+    def _transit_goal_cb(self, future):
+        handle = future.result()
+        if not handle.accepted:
+            self._transit_active = False
+            self._skip_failed_stripe()
+            return
+        self._transit_goal_handle = handle
+        handle.get_result_async().add_done_callback(self._transit_result_cb)
+
+    def _transit_result_cb(self, future):
+        self._transit_active = False
+        self._transit_goal_handle = None
+        status = future.result().status
+        pose = self._get_robot_pose()
+        if status == 4 and pose is not None and self._transit_target_xy is not None:
+            if math.hypot(pose[0] - self._transit_target_xy[0], pose[1] - self._transit_target_xy[1]) < 0.65:
+                self._state = 'SWEEP_STRIPE'
+                return
+        self.get_logger().warn(f'Transit ended (status {status}); advancing to next reachable stripe.')
+        self._skip_failed_stripe()
+
+    def _skip_failed_stripe(self):
+        if self._transit_target_xy:
+            self._failed_stripes.append(self._transit_target_xy)
+        cell = self._cells[self._cell_idx]
+        if self._stripe_idx + 1 < len(cell):
+            self._stripe_idx += 1
+        else:
+            self._cell_idx += 1
+            self._stripe_idx = 0
+        self._start_transit_to_current_stripe()
+
+    def _advance_stripe_or_cell(self):
+        if self._cell_idx >= len(self._cells):
+            self._finish_or_cleanup()
+            return
+
+        cell = self._cells[self._cell_idx]
+        if self._stripe_idx + 1 < len(cell):
+            _, _, _, prev_right = cell[self._stripe_idx]
+            self._stripe_idx += 1
+            next_y, next_x0, next_x1, next_right = cell[self._stripe_idx]
+            next_entry_x = next_x0 if next_right else next_x1
+            pose = self._get_robot_pose()
+            # If mower was cut short by an obstacle far from next stripe entry, transit cleanly via Nav2
+            if pose is not None and math.hypot(pose[0] - next_entry_x, pose[1] - next_y) > 1.2:
+                self._publish_cmd(0.0, 0.0)
+                self._start_transit_to_current_stripe()
+                return
+
+            self._uturn_target_yaw = 0.0 if next_right else math.pi
+            self._uturn_turn_sign = 1.0 if prev_right else -1.0
+            self._uturn_start_time = self.get_clock().now().nanoseconds * 1e-9
+            self._state = 'U_TURN'
+        else:
+            self.get_logger().info(f'[AREA {self._cell_idx + 1}/{len(self._cells)}] Finished cleanly!')
+            self._cell_idx += 1
+            self._stripe_idx = 0
+            self._publish_cmd(0.0, 0.0)
+            self._start_transit_to_current_stripe()
+
+    def _control_loop(self):
+        if self._state == 'DONE':
+            self._set_blade_enable(False)
+            return
+
+        pose = self._get_robot_pose()
+        if pose is None or self._latest_map is None or self._latest_scan is None:
+            return
+
+        rx, ry, yaw = pose
+        step_dist = 0.0
+        if self._prev_xy is not None:
+            step_dist = math.hypot(rx - self._prev_xy[0], ry - self._prev_xy[1])
+            self._total_distance_m += step_dist
+        self._prev_xy = (rx, ry)
+
+        if self._state == 'WAIT_READY':
+            if self._nav_client.wait_for_server(timeout_sec=0.0):
+                self._state = 'APPROACH_WALL'
+                self._set_blade_enable(False)
+                self.get_logger().info('[STAGE 1] Moving to perimeter fence (blade OFF).')
+            return
+
+        front = self._sector_min(-0.42, 0.42)
+        front_wide = self._sector_min(-0.95, 0.95)
+        front_right = self._sector_min(-1.05, -0.35)
+        right = self._sector_min(-1.85, -1.25)
+
+        if self._state == 'APPROACH_WALL':
+            self._set_blade_enable(False)
+            self._record_sample(rx, ry, yaw, False)
+            if front < 0.56 or rx >= self._max_x:
+                self._wall_entry_xy = (rx, ry)
+                self._wall_dist_traveled = 0.0
+                self._state = 'WALL_FOLLOW'
+                self._set_blade_enable(True)
+                self.get_logger().info('[STAGE 1] Perimeter edge pass started (blade ON).')
+                self._publish_cmd(0.08, 1.5)
+            else:
+                self._publish_cmd(0.46, 0.0)
+            return
+
+        if self._state == 'WALL_FOLLOW':
+            self._set_blade_enable(True)
+            self._mark_mowed(rx, ry)
+            self._mowed_distance_m += step_dist
+            self._record_sample(rx, ry, yaw, True)
+            self._wall_dist_traveled += step_dist
+
+            if (
+                self._wall_entry_xy is not None
+                and self._wall_dist_traveled > 28.0
+                and math.hypot(rx - self._wall_entry_xy[0], ry - self._wall_entry_xy[1]) < 0.85
+            ) or self._wall_dist_traveled > 40.0:
+                self._publish_cmd(0.0, 0.0)
+                self._set_blade_enable(False)
+                self.get_logger().info('[STAGE 2] Perimeter complete! Planning collision-free areas.')
+                self._build_side_to_side_area_plan(only_unmowed=False)
+                self._start_transit_to_current_stripe()
+                return
+
+            target_wall = 0.44
+            if front < 0.56:
+                self._publish_cmd(0.10, 1.55)
+            elif front_right < 0.48:
+                self._publish_cmd(0.26, 1.0)
+            else:
+                eff_right = min(right, 1.05)
+                err = target_wall - eff_right
+                wz = max(-1.1, min(1.1, 1.8 * err))
+                vx = 0.44 if abs(wz) < 0.5 else 0.30
+                self._publish_cmd(vx, wz)
+            return
+
+        if self._state == 'SWEEP_STRIPE':
+            sy, sx0, sx1, go_right = self._cells[self._cell_idx][self._stripe_idx]
+            target_yaw = 0.0 if go_right else math.pi
+            yaw_err = normalize_angle(target_yaw - yaw)
+            y_err = sy - ry
+            sweep_dir = 1.0 if go_right else -1.0
+
+            aligned = abs(yaw_err) < 0.65
+            self._set_blade_enable(aligned)
+            if aligned:
+                self._mark_mowed(rx, ry)
+                self._mowed_distance_m += step_dist
+            self._record_sample(rx, ry, yaw, aligned)
+
+            reached_end = (go_right and rx >= sx1 - 0.12) or ((not go_right) and rx <= sx0 + 0.12)
+            # Only trigger obstacle stop when actually aligned and moving along stripe
+            hit_obstacle = aligned and (front < 0.34 or front_wide < 0.28)
+
+            if reached_end or hit_obstacle:
+                self._advance_stripe_or_cell()
+                return
+
+            if abs(yaw_err) > 0.75:
+                self._publish_cmd(0.0, math.copysign(1.9, yaw_err))
+            else:
+                desired_heading = target_yaw + max(-0.42, min(0.42, 1.3 * y_err * sweep_dir))
+                h_err = normalize_angle(desired_heading - yaw)
+                wz = max(-1.3, min(1.3, 2.2 * h_err))
+                vx = 0.45 * max(0.35, 1.0 - 0.5 * abs(h_err))
+                self._publish_cmd(vx, wz)
+            return
+
+        if self._state == 'U_TURN':
+            self._set_blade_enable(False)
+            self._record_sample(rx, ry, yaw, False)
+            elapsed = (self.get_clock().now().nanoseconds * 1e-9) - self._uturn_start_time
+            yaw_err = normalize_angle(self._uturn_target_yaw - yaw)
+            if abs(yaw_err) < 0.22 or elapsed > 4.5:
+                self._state = 'SWEEP_STRIPE'
+                return
+
+            # Pivot in place if tight against an obstacle so corners never clip
+            if front_wide < 0.34:
+                self._publish_cmd(0.0, self._uturn_turn_sign * 2.0)
+            else:
+                self._publish_cmd(0.22, self._uturn_turn_sign * 1.22)
+            return
+
+        if self._state == 'TRANSIT':
+            self._set_blade_enable(False)
+            self._record_sample(rx, ry, yaw, False)
+            elapsed = (self.get_clock().now().nanoseconds * 1e-9) - self._transit_start_time
+            if elapsed > 30.0 and self._transit_active:
+                if self._transit_goal_handle is not None:
+                    self._transit_goal_handle.cancel_goal_async()
+                self._transit_active = False
+                self._skip_failed_stripe()
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = CoveragePlannerNode()
+    rclpy.spin(node)
+    node.destroy_node()
+    rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
