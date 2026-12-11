@@ -192,4 +192,23 @@
     </xacro:inertial_box>
   </link>
 
+  <!-- GPS / RTK-GNSS Link -->
+  <joint name="gps_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="gps_link"/>
+    <origin xyz="-0.10 0 ${chassis_height + 0.02}" rpy="0 0 0"/>
+  </joint>
+
+  <link name="gps_link">
+    <visual>
+      <geometry>
+        <cylinder radius="0.03" length="0.02"/>
+      </geometry>
+      <material name="silver"/>
+    </visual>
+    <xacro:inertial_cylinder mass="0.05" length="0.02" radius="0.03">
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+    </xacro:inertial_cylinder>
+  </link>
+
 </robot>

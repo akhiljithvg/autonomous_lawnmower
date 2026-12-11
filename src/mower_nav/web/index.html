@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Autonomous Lawn Mower — Google Maps Mission Planner</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+    body { display: flex; height: 100vh; background: #111827; color: #f3f4f6; overflow: hidden; }
+    #sidebar {
+      width: 340px; padding: 18px; background: #1f2937; border-right: 1px solid #374151;
+      display: flex; flex-direction: column; gap: 14px; overflow-y: auto; z-index: 1000;
+    }
+    h1 { font-size: 1.15rem; font-weight: 700; color: #34d399; }
+    p.sub { font-size: 0.82rem; color: #9ca3af; line-height: 1.35; }
+    .card { background: #111827; border: 1px solid #374151; border-radius: 10px; padding: 12px; }
+    .card h2 { font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.05em; color: #9ca3af; margin-bottom: 8px; }
+    .search-row { display: flex; gap: 6px; }
+    input[type="text"] {
+      flex: 1; padding: 8px 10px; border-radius: 6px; border: 1px solid #4b5563;
+      background: #1f2937; color: #fff; font-size: 0.88rem;
+    }
+    button {
+      padding: 9px 12px; border: none; border-radius: 6px; font-weight: 600;
+      cursor: pointer; font-size: 0.85rem; transition: opacity 0.15s;
+    }
+    button:hover { opacity: 0.9; }
+    .btn-primary { background: #10b981; color: #06281e; width: 100%; }
+    .btn-danger { background: #ef4444; color: #fff; width: 100%; }
+    .btn-secondary { background: #374151; color: #e5e7eb; }
+    .btn-warn { background: #f59e0b; color: #1f2937; }
+    .btn-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .stat { display: flex; justify-content: space-between; font-size: 0.86rem; padding: 4px 0; border-bottom: 1px solid #1f2937; }
+    .stat strong { color: #34d399; }
+    #map { flex: 1; height: 100%; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 700; background: #065f46; color: #6ee7b7; }
+    .hint { font-size: 0.78rem; color: #9ca3af; margin-top: 6px; line-height: 1.35; }
+  </style>
+</head>
+<body>
+  <div id="sidebar">
+    <div>
+      <h1>Autonomous Mower Map UI</h1>
+      <p class="sub">Find any place, zoom in to your lawn, mark the mowing boundary (and optional keep-out zones), and launch the mower.</p>
+    </div>
+
+    <div class="card">
+      <h2>1. Find Location</h2>
+      <div class="search-row">
+        <input id="searchBox" type="text" placeholder="Search city, park, address..." />
+        <button class="btn-secondary" onclick="searchPlace()">Go</button>
+      </div>
+      <div class="hint">Supports Google Hybrid Satellite, Satellite, and Street views (top-right layer toggle).</div>
+    </div>
+
+    <div class="card">
+      <h2>2. Mark Yard Area</h2>
+      <div class="btn-row">
+        <button class="btn-secondary" onclick="startDraw('boundary')">+ Lawn Area</button>
+        <button class="btn-warn" onclick="startDraw('keepout')">+ Keep-Out</button>
+      </div>
+      <div class="btn-row" style="margin-top: 8px;">
+        <button class="btn-secondary" onclick="loadSampleYard()">Sample Yard</button>
+        <button class="btn-secondary" onclick="clearAllShapes()">Clear All</button>
+      </div>
+      <div class="stat" style="margin-top: 10px;"><span>Marked Area</span><strong id="areaVal">0.0 m²</strong></div>
+      <div class="stat"><span>Keep-Out Zones</span><strong id="koVal">0</strong></div>
+    </div>
+
+    <div class="card">
+      <h2>3. Mission Control</h2>
+      <button class="btn-primary" onclick="startMowing()">Start Autonomous Mowing</button>
+      <button class="btn-danger" style="margin-top: 8px;" onclick="stopMowing()">Stop Mower</button>
+    </div>
+
+    <div class="card">
+      <h2>Live Telemetry</h2>
+      <div class="stat"><span>State</span><span class="badge" id="stateBadge">WAIT_MISSION</span></div>
+      <div class="stat"><span>Coverage</span><strong id="covVal">0.0%</strong></div>
+      <div class="stat"><span>Distance</span><strong id="distVal">0.0 m</strong></div>
+    </div>
+  </div>
+
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet.draw/1.0.4/leaflet.draw.js"></script>
+  <script>
+    const googleHybrid = L.tileLayer('https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}', {
+      maxZoom: 22, maxNativeZoom: 20, attribution: 'Google Satellite Hybrid'
+    });
+    const googleSat = L.tileLayer('https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}', {
+      maxZoom: 22, maxNativeZoom: 20, attribution: 'Google Satellite'
+    });
+    const googleStreets = L.tileLayer('https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}', {
+      maxZoom: 22, maxNativeZoom: 20, attribution: 'Google Streets'
+    });
+
+    const map = L.map('map', {
+      center: [10.0, 76.0],
+      zoom: 20,
+      layers: [googleHybrid]
+    });
+
+    L.control.layers({
+      'Google Hybrid (Satellite + Labels)': googleHybrid,
+      'Google Satellite': googleSat,
+      'Google Streets': googleStreets
+    }).addTo(map);
+
+    const drawnItems = new L.FeatureGroup().addTo(map);
+    const trailLayer = L.layerGroup().addTo(map);
+    let drawMode = 'boundary';
+    let activeDrawer = null;
+    let robotMarker = null;
+
+    map.addControl(new L.Control.Draw({
+      edit: { featureGroup: drawnItems },
+      draw: false
+    }));
+
+    function startDraw(mode) {
+      drawMode = mode;
+      if (activeDrawer) activeDrawer.disable();
+      const color = mode === 'keepout' ? '#ef4444' : '#10b981';
+      activeDrawer = new L.Draw.Polygon(map, {
+        shapeOptions: { color, fillColor: color, fillOpacity: 0.25, weight: 3 }
+      });
+      activeDrawer.enable();
+    }
+
+    map.on(L.Draw.Event.CREATED, function (e) {
+      const layer = e.layer;
+      if (drawMode === 'boundary') {
+        // Replace previous boundary so there is one active lawn boundary
+        drawnItems.eachLayer(l => {
+          if (l._role === 'boundary') drawnItems.removeLayer(l);
+        });
+      }
+      layer._role = drawMode;
+      drawnItems.addLayer(layer);
+      updateAreaStats();
+    });
+
+    map.on('draw:edited draw:deleted', updateAreaStats);
+
+    function geodesicArea(latlngs) {
+      let area = 0;
+      const n = latlngs.length;
+      if (n < 3) return 0;
+      const r = 6378137;
+      for (let i = 0; i < n; i++) {
+        const p1 = latlngs[i];
+        const p2 = latlngs[(i + 1) % n];
+        area += (p2.lng - p1.lng) * Math.PI / 180 *
+                (2 + Math.sin(p1.lat * Math.PI / 180) + Math.sin(p2.lat * Math.PI / 180));
+      }
+      return Math.abs(area * r * r / 2);
+    }
+
+    function updateAreaStats() {
+      let area = 0;
+      let koCount = 0;
+      drawnItems.eachLayer(l => {
+        if (l._role === 'boundary') area = geodesicArea(l.getLatLngs()[0]);
+        if (l._role === 'keepout') koCount++;
+      });
+      document.getElementById('areaVal').textContent = area.toFixed(1) + ' m²';
+      document.getElementById('koVal').textContent = String(koCount);
+    }
+
+    function clearAllShapes() {
+      drawnItems.clearLayers();
+      trailLayer.clearLayers();
+      updateAreaStats();
+    }
+
+    function loadSampleYard() {
+      clearAllShapes();
+      const coords = [
+        [9.9999593, 75.9999590],
+        [9.9999593, 76.0000438],
+        [10.0000362, 76.0000456],
+        [10.0000452, 76.0000091],
+        [10.0000362, 75.9999572]
+      ];
+      const poly = L.polygon(coords, { color: '#10b981', fillColor: '#10b981', fillOpacity: 0.25, weight: 3 });
+      poly._role = 'boundary';
+      drawnItems.addLayer(poly);
+      map.setView([10.0, 76.0], 20);
+      updateAreaStats();
+    }
+
+    async function searchPlace() {
+      const q = document.getElementById('searchBox').value.trim();
+      if (!q) return;
+      const res = await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&q=' + encodeURIComponent(q));
+      const data = await res.json();
+      if (data.length > 0) {
+        map.setView([parseFloat(data[0].lat), parseFloat(data[0].lon)], 19);
+      } else {
+        alert('Place not found. Try a broader city or address.');
+      }
+    }
+
+    document.getElementById('searchBox').addEventListener('keydown', e => {
+      if (e.key === 'Enter') searchPlace();
+    });
+
+    function buildGeoJsonPayload() {
+      const features = [];
+      let boundaryLatLngs = null;
+      drawnItems.eachLayer(l => {
+        const gj = l.toGeoJSON();
+        gj.properties = { role: l._role || 'boundary' };
+        features.push(gj);
+        if (l._role === 'boundary') boundaryLatLngs = l.getLatLngs()[0];
+      });
+      if (!boundaryLatLngs) return null;
+
+      // Use polygon centroid as local Gazebo (0, 0) datum
+      let sumLat = 0, sumLon = 0;
+      boundaryLatLngs.forEach(p => { sumLat += p.lat; sumLon += p.lng; });
+      return {
+        origin_lat: sumLat / boundaryLatLngs.length,
+        origin_lon: sumLon / boundaryLatLngs.length,
+        geojson: { type: 'FeatureCollection', features }
+      };
+    }
+
+    async function startMowing() {
+      const payload = buildGeoJsonPayload();
+      if (!payload) {
+        alert('Please mark a Lawn Area polygon first (or click Sample Yard).');
+        return;
+      }
+      trailLayer.clearLayers();
+      const res = await fetch('/api/start_mowing', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) alert('Failed to start mowing mission.');
+    }
+
+    async function stopMowing() {
+      await fetch('/api/stop_mowing', { method: 'POST' });
+    }
+
+    async function pollStatus() {
+      try {
+        const res = await fetch('/api/status');
+        const data = await res.json();
+        document.getElementById('stateBadge').textContent = data.status.state || 'UNKNOWN';
+        document.getElementById('covVal').textContent = (data.status.coverage_percent || 0).toFixed(1) + '%';
+        document.getElementById('distVal').textContent = (data.status.total_distance_m || 0).toFixed(1) + ' m';
+
+        if (data.robot) {
+          const [rlat, rlon] = data.robot;
+          if (!robotMarker) {
+            robotMarker = L.circleMarker([rlat, rlon], {
+              radius: 7, color: '#ffffff', weight: 2, fillColor: '#22c55e', fillOpacity: 1
+            }).addTo(map);
+          } else {
+            robotMarker.setLatLng([rlat, rlon]);
+          }
+        }
+
+        trailLayer.clearLayers();
+        if (data.trail && data.trail.length > 0) {
+          data.trail.forEach(([lat, lon]) => {
+            L.circle([lat, lon], { radius: 0.20, stroke: false, fillColor: '#22c55e', fillOpacity: 0.55 }).addTo(trailLayer);
+          });
+        }
+      } catch (e) {}
+    }
+
+    setInterval(pollStatus, 1000);
+  </script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Backyard Lawn Boundary",
+        "role": "boundary"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [75.9999590, 9.9999593],
+            [76.0000438, 9.9999593],
+            [76.0000456, 10.0000362],
+            [76.0000091, 10.0000452],
+            [75.9999572, 10.0000362],
+            [75.9999590, 9.9999593]
+          ]
+        ]
+      }
+    }
+  ]
+}

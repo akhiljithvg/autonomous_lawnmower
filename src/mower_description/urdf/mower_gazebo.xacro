@@ -75,4 +75,15 @@
     </sensor>
   </gazebo>
 
+  <!-- GPS / NavSat Sensor -->
+  <gazebo reference="gps_link">
+    <sensor name="navsat_sensor" type="navsat">
+      <pose>0 0 0 0 0 0</pose>
+      <topic>/gps/fix</topic>
+      <update_rate>10</update_rate>
+      <gz_frame_id>gps_link</gz_frame_id>
+      <always_on>1</always_on>
+    </sensor>
+  </gazebo>
+
 </robot>
