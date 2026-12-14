@@ -13,6 +13,7 @@ setup(
         ('share/' + package_name, ['package.xml']),
         (os.path.join('share', package_name, 'launch'), glob('launch/*.launch.py')),
         (os.path.join('share', package_name, 'config'), glob('config/*.yaml') + glob('config/*.geojson')),
+        (os.path.join('share', package_name, 'rviz'), glob('rviz/*.rviz')),
         (os.path.join('share', package_name, 'web'), glob('web/*.html')),
     ],
     install_requires=['setuptools'],
@@ -26,6 +27,7 @@ setup(
             'coverage_planner_node = mower_nav.coverage_planner_node:main',
             'mowing_visualizer_node = mower_nav.mowing_visualizer_node:main',
             'map_ui_node = mower_nav.map_ui_node:main',
+            'indoor_ui_node = mower_nav.indoor_ui_node:main',
         ],
     },
 )

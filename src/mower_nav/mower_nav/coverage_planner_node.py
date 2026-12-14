@@ -47,6 +47,16 @@ class CoveragePlannerNode(Node):
         self.declare_parameter('min_stripe_length', 0.40)
         self.declare_parameter('grid_res', 0.10)
         self.declare_parameter('log_dir', os.path.expanduser('~/mower_ws/mowing_logs'))
+        self.declare_parameter('base_frame', 'base_footprint')
+        self.declare_parameter('linear_vel', 0.45)
+        self.declare_parameter('angular_vel', 1.50)
+        self.declare_parameter('wall_target_dist', 0.44)
+        self.declare_parameter('front_stop_dist', 0.56)
+        self.declare_parameter('obstacle_stop_dist', 0.34)
+        self.declare_parameter('wall_min_loop_dist', 28.0)
+        self.declare_parameter('wall_max_dist', 40.0)
+        self.declare_parameter('auto_bounds_from_map', False)
+        self.declare_parameter('require_known_free', False)
 
         # Outdoor / Google Maps GeoJSON polygon parameters
         self.declare_parameter('boundary_mode', 'wall_follow')  # 'wall_follow' or 'polygon'
@@ -69,11 +79,13 @@ class CoveragePlannerNode(Node):
             String, '/start_geojson_mission', self._mission_cb, 10
         )
         self._stop_sub = self.create_subscription(Empty, '/stop_mowing', self._stop_cb, 10)
+        self._recover_sub = self.create_subscription(Empty, '/re_cover_unmowed', self._recover_cb, 10)
         self._cmd_pub = self.create_publisher(Twist, '/cmd_vel_nav', 10)
         self._blade_enable_pub = self.create_publisher(Bool, '/mowing_blade_enable', 10)
         self._status_pub = self.create_publisher(String, '/coverage_status', 10)
         self._plan_pub = self.create_publisher(Path, '/coverage_plan', map_qos)
         self._boundary_pub = self.create_publisher(Path, '/yard_boundary', map_qos)
+        self._cov_grid_pub = self.create_publisher(OccupancyGrid, '/coverage_grid', map_qos)
 
         self._nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
         self._tf_buffer = tf2_ros.Buffer()
@@ -81,6 +93,16 @@ class CoveragePlannerNode(Node):
 
         self._wait_for_mission = bool(self.get_parameter('wait_for_mission').value)
         self._boundary_mode = str(self.get_parameter('boundary_mode').value)
+        self._base_frame = str(self.get_parameter('base_frame').value)
+        self._linear_vel = float(self.get_parameter('linear_vel').value)
+        self._angular_vel = float(self.get_parameter('angular_vel').value)
+        self._wall_target_dist = float(self.get_parameter('wall_target_dist').value)
+        self._front_stop_dist = float(self.get_parameter('front_stop_dist').value)
+        self._obstacle_stop_dist = float(self.get_parameter('obstacle_stop_dist').value)
+        self._wall_min_loop_dist = float(self.get_parameter('wall_min_loop_dist').value)
+        self._wall_max_dist = float(self.get_parameter('wall_max_dist').value)
+        self._auto_bounds_from_map = bool(self.get_parameter('auto_bounds_from_map').value)
+        self._require_known_free = bool(self.get_parameter('require_known_free').value)
         geojson_path = str(self.get_parameter('geojson_file').value)
         self._outer_poly: list[tuple[float, float]] = []
         self._inset_poly: list[tuple[float, float]] = []
@@ -120,6 +142,7 @@ class CoveragePlannerNode(Node):
         self._mowed_distance_m = 0.0
         self._trajectory_log: list[dict] = []
         self._last_log_xy: tuple[float, float] | None = None
+        self._last_wall_wz = 0.0
 
         if (not self._wait_for_mission) and geojson_path and os.path.isfile(geojson_path):
             olat = float(self.get_parameter('origin_lat').value)
@@ -208,6 +231,25 @@ class CoveragePlannerNode(Node):
         if self._transit_goal_handle is not None:
             self._transit_goal_handle.cancel_goal_async()
             self._transit_goal_handle = None
+        self._transit_active = False
+        self._publish_cmd(0.0, 0.0)
+        self._set_blade_enable(False)
+        self._state = 'DONE'
+        self._save_mission_record()
+        self.get_logger().info('Mowing stopped via /stop_mowing.')
+
+    def _recover_cb(self, _msg: Empty):
+        """Re-audit the coverage grid and mow any remaining uncovered reachable areas."""
+        if self._latest_map is None:
+            return
+        self._failed_stripes.clear()
+        self._cleanup_round = 0
+        self._build_side_to_side_area_plan(only_unmowed=True)
+        if self._cells:
+            self.get_logger().info(f'[RE-AUDIT] Found {len(self._cells)} uncovered areas; covering now.')
+            self._start_transit_to_current_stripe()
+        else:
+            self.get_logger().info('[RE-AUDIT] All reachable areas are already covered!')
         self._transit_active = False
         self._set_blade_enable(False)
         self._publish_cmd(0.0, 0.0)
@@ -306,13 +348,41 @@ class CoveragePlannerNode(Node):
                 if point_in_polygon(x, y, ko):
                     return False
         if self._latest_map is None or self._inflated_grid is None:
-            return True
+            return not self._require_known_free
         info = self._latest_map.info
         col = int(math.floor((x - info.origin.position.x) / info.resolution))
         row = int(math.floor((y - info.origin.position.y) / info.resolution))
         if row < 0 or row >= info.height or col < 0 or col >= info.width:
-            return True
+            return not self._require_known_free
+        if self._require_known_free and self._latest_map.data[row * info.width + col] < 0:
+            return False
         return not bool(self._inflated_grid[row, col])
+
+    def _update_bounds_from_map(self):
+        """Fit the coverage grid to the mapped indoor free space from /map."""
+        if self._latest_map is None:
+            return
+        info = self._latest_map.info
+        data = np.array(self._latest_map.data, dtype=np.int16).reshape((info.height, info.width))
+        free_rows, free_cols = np.where((data >= 0) & (data <= 25))
+        if len(free_rows) == 0:
+            return
+        self._min_x = info.origin.position.x + float(free_cols.min()) * info.resolution
+        self._max_x = info.origin.position.x + float(free_cols.max() + 1) * info.resolution
+        self._min_y = info.origin.position.y + float(free_rows.min()) * info.resolution
+        self._max_y = info.origin.position.y + float(free_rows.max() + 1) * info.resolution
+        self._gw = max(1, int(math.ceil((self._max_x - self._min_x) / self._grid_res)))
+        self._gh = max(1, int(math.ceil((self._max_y - self._min_y) / self._grid_res)))
+        self._cov_grid = np.zeros((self._gh, self._gw), dtype=np.uint8)
+        if self._inflated_grid is not None:
+            self._sync_obstacles_to_cov_grid(self._latest_map, self._inflated_grid)
+        for sample in self._trajectory_log:
+            if sample.get('blade'):
+                self._mark_mowed(sample['x'], sample['y'])
+        self.get_logger().info(
+            f'[INDOOR BOUNDS] Fitted from SLAM /map: '
+            f'x=[{self._min_x:.2f}, {self._max_x:.2f}], y=[{self._min_y:.2f}, {self._max_y:.2f}]'
+        )
 
     def _mark_mowed(self, x: float, y: float):
         blade_r = float(self.get_parameter('blade_width').value) * 0.5
@@ -367,10 +437,38 @@ class CoveragePlannerNode(Node):
             f'({record["coverage_percent"]}% covered, {record["mowed_area_m2"]} m^2 mowed).'
         )
 
+    def _build_coverage_occupancy(self) -> np.ndarray:
+        """Return 2D grid: -1=unknown, 0=uncovered free, 50=mowed, 100=obstacle."""
+        out = np.zeros((self._gh, self._gw), dtype=np.int8)
+        out[self._cov_grid == 1] = 50
+        out[self._cov_grid == 2] = 100
+        if self._require_known_free and self._latest_map is not None:
+            info = self._latest_map.info
+            ox, oy, res = info.origin.position.x, info.origin.position.y, info.resolution
+            ys = self._min_y + (np.arange(self._gh) + 0.5) * self._grid_res
+            xs = self._min_x + (np.arange(self._gw) + 0.5) * self._grid_res
+            rows = np.floor((ys - oy) / res).astype(int)
+            cols = np.floor((xs - ox) / res).astype(int)
+            valid_r = (rows >= 0) & (rows < info.height)
+            valid_c = (cols >= 0) & (cols < info.width)
+            map_arr = np.array(self._latest_map.data, dtype=np.int16).reshape((info.height, info.width))
+            for gy in range(self._gh):
+                if not valid_r[gy]:
+                    out[gy, :] = -1
+                    continue
+                mr = rows[gy]
+                for gx in range(self._gw):
+                    if (not valid_c[gx] or map_arr[mr, cols[gx]] < 0) and self._cov_grid[gy, gx] == 0:
+                        out[gy, gx] = -1
+        return out
+
     def _publish_status(self):
-        reachable = int(np.sum(self._cov_grid != 2))
-        mowed = int(np.sum(self._cov_grid == 1))
+        out = self._build_coverage_occupancy()
+        mowed = int(np.sum(out == 50))
+        uncovered = int(np.sum(out == 0))
+        reachable = mowed + uncovered
         pct = 100.0 * mowed / max(1, reachable)
+        cell_area = self._grid_res * self._grid_res
         msg = String()
         msg.data = json.dumps({
             'state': self._state,
@@ -378,15 +476,31 @@ class CoveragePlannerNode(Node):
             'coverage_percent': round(pct, 1),
             'mowed_cells': mowed,
             'reachable_cells': reachable,
+            'mowed_area_m2': round(mowed * cell_area, 2),
+            'reachable_area_m2': round(reachable * cell_area, 2),
             'total_distance_m': round(self._total_distance_m, 2),
+            'blade': self._state in ('WALL_FOLLOW', 'POLYGON_PERIMETER', 'SWEEP_STRIPE'),
         })
         self._status_pub.publish(msg)
+
+        grid = OccupancyGrid()
+        grid.header.frame_id = 'map'
+        grid.header.stamp = self.get_clock().now().to_msg()
+        grid.info.resolution = float(self._grid_res)
+        grid.info.width = int(self._gw)
+        grid.info.height = int(self._gh)
+        grid.info.origin.position.x = float(self._min_x)
+        grid.info.origin.position.y = float(self._min_y)
+        grid.info.origin.orientation.w = 1.0
+        grid.data = out.flatten().tolist()
+        self._cov_grid_pub.publish(grid)
+
         if self._state not in ('WAIT_READY', 'WAIT_MISSION', 'DONE'):
             self.get_logger().info(f'[{self._state}] Recorded coverage: {pct:.1f}% ({mowed}/{reachable} cells)')
 
     def _get_robot_pose(self) -> tuple[float, float, float] | None:
         try:
-            tf = self._tf_buffer.lookup_transform('map', 'base_footprint', rclpy.time.Time())
+            tf = self._tf_buffer.lookup_transform('map', self._base_frame, rclpy.time.Time())
             q = tf.transform.rotation
             yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
             return (tf.transform.translation.x, tf.transform.translation.y, yaw)
@@ -408,6 +522,36 @@ class CoveragePlannerNode(Node):
             ang += scan.angle_increment
         return best
 
+    def _estimate_right_wall(self) -> tuple[float, float] | None:
+        """Fit perpendicular distance and heading angle to the right wall using laser points."""
+        if self._latest_scan is None:
+            return None
+        scan = self._latest_scan
+        pts_x = []
+        pts_y = []
+        ang = scan.angle_min
+        for r in scan.ranges:
+            a = normalize_angle(ang)
+            if -2.05 <= a <= -1.05:
+                if scan.range_min <= r <= min(scan.range_max, 1.8) and math.isfinite(r):
+                    pts_x.append(r * math.cos(a))
+                    pts_y.append(r * math.sin(a))
+            ang += scan.angle_increment
+        if len(pts_x) < 4:
+            return None
+        x_arr = np.array(pts_x)
+        y_arr = np.array(pts_y)
+        xm, ym = float(x_arr.mean()), float(y_arr.mean())
+        dx = x_arr - xm
+        dy = y_arr - ym
+        denom = float(np.dot(dx, dx))
+        if denom < 1e-6:
+            return None
+        slope = float(np.dot(dx, dy)) / denom
+        wall_angle = math.atan(slope)
+        perp_dist = abs(ym - slope * xm) / math.hypot(1.0, slope)
+        return (perp_dist, wall_angle)
+
     def _set_blade_enable(self, enabled: bool):
         msg = Bool()
         msg.data = enabled
@@ -423,7 +567,7 @@ class CoveragePlannerNode(Node):
         self, y: float, min_x: float, max_x: float, only_unmowed: bool = False
     ) -> list[tuple[float, float]]:
         step = self._grid_res if only_unmowed else (self._latest_map.info.resolution if self._latest_map else 0.05)
-        min_len = float(self.get_parameter('min_stripe_length').value)
+        min_len = 0.12 if only_unmowed else float(self.get_parameter('min_stripe_length').value)
 
         # In polygon mode, pre-clip sweep line y against GeoJSON polygon first
         if self._inset_poly:
@@ -459,7 +603,12 @@ class CoveragePlannerNode(Node):
 
     def _build_side_to_side_area_plan(self, only_unmowed: bool = False):
         step_y = float(self.get_parameter('lane_step').value)
-        margin = 0.25 if self._inset_poly else 0.34
+        if self._inset_poly:
+            margin = 0.25
+        elif self._auto_bounds_from_map:
+            margin = 0.05
+        else:
+            margin = 0.34
         in_min_x = self._min_x + margin
         in_max_x = self._max_x - margin
         in_min_y = self._min_y + margin
@@ -541,8 +690,9 @@ class CoveragePlannerNode(Node):
         self.get_logger().info(f'[{label}] {len(self._cells)} areas, {total_stripes} stripes.')
 
     def _finish_or_cleanup(self):
-        if self._cleanup_round < 2:
+        if self._cleanup_round < 5:
             self._cleanup_round += 1
+            self._failed_stripes.clear()
             self._build_side_to_side_area_plan(only_unmowed=True)
             if self._cells:
                 self.get_logger().info(
@@ -669,7 +819,7 @@ class CoveragePlannerNode(Node):
             next_y, next_x0, next_x1, next_right = cell[self._stripe_idx]
             next_entry_x = next_x0 if next_right else next_x1
             pose = self._get_robot_pose()
-            if pose is not None and math.hypot(pose[0] - next_entry_x, pose[1] - next_y) > 1.2:
+            if pose is not None and math.hypot(pose[0] - next_entry_x, pose[1] - next_y) > 0.65:
                 self._publish_cmd(0.0, 0.0)
                 self._start_transit_to_current_stripe()
                 return
@@ -723,15 +873,15 @@ class CoveragePlannerNode(Node):
         if self._state == 'APPROACH_WALL':
             self._set_blade_enable(False)
             self._record_sample(rx, ry, yaw, False)
-            if front < 0.56 or rx >= self._max_x:
+            if front < self._front_stop_dist or ((not self._auto_bounds_from_map) and rx >= self._max_x):
                 self._wall_entry_xy = (rx, ry)
                 self._wall_dist_traveled = 0.0
                 self._state = 'WALL_FOLLOW'
                 self._set_blade_enable(True)
                 self.get_logger().info('[STAGE 1] Perimeter edge pass started (blade ON).')
-                self._publish_cmd(0.08, 1.5)
+                self._publish_cmd(min(0.08, self._linear_vel * 0.3), self._angular_vel)
             else:
-                self._publish_cmd(0.46, 0.0)
+                self._publish_cmd(self._linear_vel, 0.0)
             return
 
         if self._state == 'WALL_FOLLOW':
@@ -743,26 +893,39 @@ class CoveragePlannerNode(Node):
 
             if (
                 self._wall_entry_xy is not None
-                and self._wall_dist_traveled > 28.0
+                and self._wall_dist_traveled > self._wall_min_loop_dist
                 and math.hypot(rx - self._wall_entry_xy[0], ry - self._wall_entry_xy[1]) < 0.85
-            ) or self._wall_dist_traveled > 40.0:
+            ) or self._wall_dist_traveled > self._wall_max_dist:
                 self._publish_cmd(0.0, 0.0)
                 self._set_blade_enable(False)
+                if self._auto_bounds_from_map:
+                    self._update_bounds_from_map()
                 self.get_logger().info('[STAGE 2] Perimeter complete! Planning collision-free areas.')
                 self._build_side_to_side_area_plan(only_unmowed=False)
                 self._start_transit_to_current_stripe()
                 return
 
-            target_wall = 0.44
-            if front < 0.56:
-                self._publish_cmd(0.10, 1.55)
-            elif front_right < 0.48:
-                self._publish_cmd(0.26, 1.0)
+            target_wall = self._wall_target_dist
+            if front < self._front_stop_dist:
+                self._last_wall_wz = self._angular_vel
+                self._publish_cmd(min(0.08, self._linear_vel * 0.3), self._angular_vel)
+            elif front_right < self._wall_target_dist + 0.04:
+                self._last_wall_wz = self._angular_vel * 0.67
+                self._publish_cmd(self._linear_vel * 0.6, self._last_wall_wz)
             else:
-                eff_right = min(right, 1.05)
-                err = target_wall - eff_right
-                wz = max(-1.1, min(1.1, 1.8 * err))
-                vx = 0.44 if abs(wz) < 0.5 else 0.30
+                wall_fit = self._estimate_right_wall()
+                if wall_fit is not None and wall_fit[0] < target_wall + 0.45:
+                    perp_dist, wall_angle = wall_fit
+                    dist_err = target_wall - perp_dist
+                    # PD / wall-aligned steering: align parallel to wall + maintain target distance
+                    raw_wz = 1.4 * dist_err + 1.6 * wall_angle
+                else:
+                    eff_right = min(right, target_wall + 0.35)
+                    raw_wz = 1.2 * (target_wall - eff_right)
+                raw_wz = max(-self._angular_vel * 0.75, min(self._angular_vel * 0.75, raw_wz))
+                wz = 0.55 * raw_wz + 0.45 * self._last_wall_wz
+                self._last_wall_wz = wz
+                vx = self._linear_vel if abs(wz) < 0.35 else self._linear_vel * 0.70
                 self._publish_cmd(vx, wz)
             return
 
@@ -817,19 +980,19 @@ class CoveragePlannerNode(Node):
             self._record_sample(rx, ry, yaw, aligned)
 
             reached_end = (go_right and rx >= sx1 - 0.12) or ((not go_right) and rx <= sx0 + 0.12)
-            hit_obstacle = aligned and (front < 0.34 or front_wide < 0.28)
+            hit_obstacle = aligned and (front < self._obstacle_stop_dist or front_wide < (self._obstacle_stop_dist - 0.06))
 
             if reached_end or hit_obstacle:
                 self._advance_stripe_or_cell()
                 return
 
             if abs(yaw_err) > 0.75:
-                self._publish_cmd(0.0, math.copysign(1.9, yaw_err))
+                self._publish_cmd(0.0, math.copysign(self._angular_vel, yaw_err))
             else:
                 desired_heading = target_yaw + max(-0.42, min(0.42, 1.3 * y_err * sweep_dir))
                 h_err = normalize_angle(desired_heading - yaw)
-                wz = max(-1.3, min(1.3, 2.2 * h_err))
-                vx = 0.45 * max(0.35, 1.0 - 0.5 * abs(h_err))
+                wz = max(-self._angular_vel * 0.85, min(self._angular_vel * 0.85, 2.2 * h_err))
+                vx = self._linear_vel * max(0.35, 1.0 - 0.5 * abs(h_err))
                 self._publish_cmd(vx, wz)
             return
 
@@ -838,14 +1001,14 @@ class CoveragePlannerNode(Node):
             self._record_sample(rx, ry, yaw, False)
             elapsed = (self.get_clock().now().nanoseconds * 1e-9) - self._uturn_start_time
             yaw_err = normalize_angle(self._uturn_target_yaw - yaw)
-            if abs(yaw_err) < 0.22 or elapsed > 4.5:
+            if abs(yaw_err) < 0.22 or elapsed > 6.0:
                 self._state = 'SWEEP_STRIPE'
                 return
 
-            if front_wide < 0.34:
-                self._publish_cmd(0.0, self._uturn_turn_sign * 2.0)
+            if front_wide < self._obstacle_stop_dist:
+                self._publish_cmd(0.0, self._uturn_turn_sign * self._angular_vel)
             else:
-                self._publish_cmd(0.22, self._uturn_turn_sign * 1.22)
+                self._publish_cmd(self._linear_vel * 0.5, self._uturn_turn_sign * min(1.22, self._angular_vel * 0.85))
             return
 
         if self._state == 'TRANSIT':

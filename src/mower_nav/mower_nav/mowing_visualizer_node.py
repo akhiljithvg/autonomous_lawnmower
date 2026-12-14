@@ -12,6 +12,8 @@ class MowingVisualizerNode(Node):
     def __init__(self):
         super().__init__('mowing_visualizer_node')
         self.declare_parameter('blade_width', 0.4)
+        self.declare_parameter('base_frame', 'base_footprint')
+        self._base_frame = str(self.get_parameter('base_frame').value)
 
         self._blade_active = False
         self._blade_enabled = True
@@ -53,7 +55,7 @@ class MowingVisualizerNode(Node):
             return
 
         try:
-            tf = self._tf_buffer.lookup_transform('map', 'base_footprint', rclpy.time.Time())
+            tf = self._tf_buffer.lookup_transform('map', self._base_frame, rclpy.time.Time())
         except tf2_ros.TransformException:
             return
 

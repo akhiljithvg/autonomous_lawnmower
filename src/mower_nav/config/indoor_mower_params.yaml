@@ -1,0 +1,31 @@
+coverage_planner_node:
+  ros__parameters:
+    base_frame: "base_link"
+    boundary_mode: "wall_follow"
+    wait_for_mission: false
+
+    # Physical indoor bot (0.30m x 0.30m diff_drive_robot) dimensions & coverage
+    blade_width: 0.24
+    lane_step: 0.20
+    safety_radius: 0.22
+    min_stripe_length: 0.30
+    grid_res: 0.10
+
+    # Indoor speeds (matched to diff_drive_robot Nav2 limits: max_vel_x=0.26, max_vel_theta=1.0)
+    linear_vel: 0.20
+    angular_vel: 0.85
+
+    # Indoor wall-following & obstacle thresholds (no GPS)
+    wall_target_dist: 0.35
+    front_stop_dist: 0.40
+    obstacle_stop_dist: 0.28
+    wall_min_loop_dist: 6.0
+    wall_max_dist: 25.0
+
+    # Automatically fit coverage grid to mapped indoor free space from SLAM /map
+    auto_bounds_from_map: true
+    require_known_free: true
+    min_x: -4.0
+    max_x: 4.0
+    min_y: -4.0
+    max_y: 4.0

@@ -1,10 +1,11 @@
-# Autonomous Lawn Mower Simulation (ROS 2 Jazzy + Gazebo Harmonic)
+# Autonomous Lawn Mower (ROS 2 Jazzy: Simulation + Physical Indoor Bot)
 
-An end-to-end autonomous lawn mower simulation built from scratch for **Ubuntu 24.04**, **ROS 2 Jazzy Jalisco**, and **Gazebo Harmonic** (`ros_gz_sim` + `ros_gz_bridge`).
+An end-to-end autonomous lawn mower built for **Ubuntu 24.04**, **ROS 2 Jazzy Jalisco**, and **Gazebo Harmonic** (`ros_gz_sim` + `ros_gz_bridge`), plus full **physical indoor robot** integration via [`autonav-physicalbot`](https://github.com/akhiljithvg/autonav-physicalbot.git) (`diff_drive_robot`).
 
-It supports **two complete operating modes**:
+It supports **three complete operating modes**:
 1. **Fenced Backyard Mode (`full_sim.launch.py`):** EKF sensor fusion (`robot_localization`), online SLAM (`slam_toolbox`), Nav2, and power-saving BCD/Roomba coverage.
 2. **Open-Yard Google Maps Mode (`open_yard_sim.launch.py`):** Wall-less outdoor grass field using **Dual-EKF + RTK-GPS (`navsat_transform_node`)** and an interactive **Google Maps Web UI** (`http://localhost:8085`) where you can search any location, zoom in, draw your lawn boundary and keep-out zones, and launch the mower live.
+3. **Indoor Physical Robot Mode (`indoor_physical_mower.launch.py`, No GPS):** Integrates `diff_drive_robot` (Raspberry Pi 4B + RPLidar A1 + Arduino `ros_arduino_bridge` + HiWonder 10-axis IMU) with PD wall-aligned perimeter following, dynamic SLAM `/map` bounds, 5-round cleanup audits, RViz2 coverage visualization, and an offline **Indoor Coverage Web UI** (`http://localhost:8086`).
 
 ![Autonomous Lawn Mower Coverage Result](docs/images/coverage_result.png)
 
@@ -62,11 +63,15 @@ flowchart LR
 
 ```text
 mower_ws/
-├── docs/images/coverage_result.png
+├── docs/images/
+│   ├── coverage_result.png
+│   ├── indoor_rviz_coverage.jpg
+│   └── indoor_webui_coverage.png
 └── src/
+    ├── diff_drive_robot/    # Physical bot bringup (RPLidar, Arduino bridge, IMU, EKF, Nav2)
     ├── mower_description/   # URDF/Xacro model, inertia macros, Gazebo plugins, RViz2 config
     ├── mower_sim/           # backyard.sdf, open_yard.sdf, ros_gz_bridge config, sim.launch.py
-    └── mower_nav/           # EKF, GPS Dual-EKF, SLAM, Nav2 params, coverage planner, Google Maps Web UI
+    └── mower_nav/           # EKF, GPS Dual-EKF, SLAM, Nav2, coverage planner, Web UIs (GPS & Indoor)
 ```
 
 ---
@@ -105,6 +110,27 @@ Then open **`http://localhost:8085`** in your browser:
 2. **Mark Area:** Click **+ Lawn Area** (or **Sample Yard**) to draw your mowing boundary, and optionally **+ Keep-Out** for trees/flowerbeds.
 3. **Start Mowing:** Click **Start Autonomous Mowing** and watch the mower cut the marked area live in both Google Maps and RViz2/Gazebo.
 
+### 5. Launch Option C — Indoor Physical Mower (`autonav-physicalbot`, No GPS)
+Uses `diff_drive_robot` (RPLidar A1 + Arduino `ros_arduino_bridge` + HiWonder IMU + EKF + `slam_toolbox` + Nav2) with indoor coverage planning (`indoor_mower_params.yaml`), PD wall-aligned perimeter following, dynamic SLAM `/map` bounds, and live coverage tracking:
+
+1. **On the Raspberry Pi (hardware drivers):**
+   ```bash
+   ros2 launch diff_drive_robot real_robot.launch.py
+   ```
+2. **On the PC (EKF + SLAM + Nav2 + Indoor Coverage Mower + RViz2 + Web UI):**
+   ```bash
+   cd ~/mower_ws && source /opt/ros/jazzy/setup.bash && source install/setup.bash
+   ros2 launch mower_nav indoor_physical_mower.launch.py
+   ```
+   *(To run on a pre-saved static indoor map instead of live SLAM, pass `slam:=False map:=/path/to/map.yaml` and set **2D Pose Estimate** in RViz2. To test in simulation with the `diff_drive_robot` Gazebo world, pass `use_sim_time:=true`.)*
+
+3. **Monitor Coverage Live:**
+   - **RViz2 (`indoor_mower.rviz`):** Shows `/map`, `/scan`, `/coverage_plan`, and green `/mowing_trail`.
+   - **Offline Indoor Web UI (`http://localhost:8086`):** Shows live coverage %, mowed area (`m²`), covered/uncovered cells (`/coverage_grid`), robot pose, and **Cover Unmowed Areas** (`/re_cover_unmowed`) / **Stop Mower** (`/stop_mowing`) buttons.
+
+![Indoor Mower Offline Web UI — 100% Coverage](docs/images/indoor_webui_coverage.png)
+![Indoor Mower RViz2 Coverage Trail](docs/images/indoor_rviz_coverage.jpg)
+
 ---
 
 ## Key ROS 2 Topics
@@ -119,4 +145,6 @@ Then open **`http://localhost:8085`** in your browser:
 | `/coverage_plan` | `nav_msgs/Path` | Planned BCD coverage path |
 | `/blade_active` | `std_msgs/Bool` | Active cutting state |
 | `/mowing_trail` | `visualization_msgs/Marker` | Painted mowed grass trail in RViz2 |
-| `/coverage_status` | `std_msgs/String` | Live JSON coverage percentage & distance |
+| `/coverage_grid` | `nav_msgs/OccupancyGrid` | Live covered (`50`), uncovered (`0`), and obstacle (`100`) cells |
+| `/coverage_status` | `std_msgs/String` | Live JSON coverage percentage, area, & distance |
+| `/re_cover_unmowed` | `std_msgs/Empty` | Re-audit and cover any remaining uncovered areas |

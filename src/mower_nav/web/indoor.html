@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Indoor Mower Coverage Dashboard</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: #0f172a; color: #e2e8f0; display: flex; height: 100vh; }
+    #sidebar { width: 320px; padding: 20px; background: #1e293b; border-right: 1px solid #334155; display: flex; flex-direction: column; gap: 14px; }
+    h1 { font-size: 18px; margin: 0; color: #f8fafc; }
+    .sub { font-size: 12px; color: #94a3b8; }
+    .card { background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 14px; }
+    .metric-label { font-size: 12px; color: #94a3b8; }
+    .metric-val { font-size: 26px; font-weight: 700; color: #22c55e; margin-top: 2px; }
+    .bar-bg { height: 10px; background: #334155; border-radius: 99px; overflow: hidden; margin-top: 8px; }
+    .bar-fill { height: 100%; background: linear-gradient(90deg, #22c55e, #4ade80); width: 0%; transition: width 0.3s; }
+    .row { display: flex; justify-content: space-between; font-size: 13px; margin-top: 6px; }
+    .badge { display: inline-block; padding: 3px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; background: #334155; }
+    .badge.on { background: #166534; color: #86efac; }
+    button { width: 100%; padding: 11px; border: 0; border-radius: 8px; font-size: 14px; font-weight: 600; cursor: pointer; }
+    .btn-green { background: #22c55e; color: #052e16; }
+    .btn-red { background: #ef4444; color: #fff; }
+    .legend { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 12px; }
+    .leg-item { display: flex; align-items: center; gap: 6px; }
+    .swatch { width: 14px; height: 14px; border-radius: 3px; }
+    #main { flex: 1; display: flex; align-items: center; justify-content: center; padding: 16px; position: relative; }
+    canvas { background: #020617; border: 1px solid #334155; border-radius: 10px; max-width: 100%; max-height: 100%; }
+  </style>
+</head>
+<body>
+  <div id="sidebar">
+    <div>
+      <h1>Indoor Autonomous Mower</h1>
+      <div class="sub">SLAM + Nav2 Coverage (No GPS)</div>
+    </div>
+
+    <div class="card">
+      <div class="metric-label">Coverage</div>
+      <div class="metric-val" id="pct">0.0%</div>
+      <div class="bar-bg"><div class="bar-fill" id="bar"></div></div>
+      <div class="row"><span>Mowed Area</span><strong id="area">0.00 / 0.00 m²</strong></div>
+      <div class="row"><span>Cells</span><strong id="cells">0 / 0</strong></div>
+      <div class="row"><span>Distance</span><strong id="dist">0.00 m</strong></div>
+    </div>
+
+    <div class="card">
+      <div class="row"><span>State</span><span class="badge" id="state">WAIT_READY</span></div>
+      <div class="row"><span>Blade</span><span class="badge" id="blade">OFF</span></div>
+    </div>
+
+    <div class="card legend">
+      <div class="leg-item"><div class="swatch" style="background:#22c55e"></div>Covered</div>
+      <div class="leg-item"><div class="swatch" style="background:#cbd5e1"></div>Uncovered</div>
+      <div class="leg-item"><div class="swatch" style="background:#0f172a;border:1px solid #475569"></div>Obstacle</div>
+      <div class="leg-item"><div class="swatch" style="background:#38bdf8"></div>Planned Path</div>
+    </div>
+
+    <button class="btn-green" onclick="post('/api/recover')">Cover Unmowed Areas</button>
+    <button class="btn-red" onclick="post('/api/stop')">Stop Mower</button>
+  </div>
+
+  <div id="main">
+    <canvas id="mapCanvas" width="800" height="800"></canvas>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('mapCanvas');
+    const ctx = canvas.getContext('2d');
+
+    async function post(url) {
+      await fetch(url, { method: 'POST' });
+    }
+
+    function draw(data) {
+      const s = data.status || {};
+      const pct = s.coverage_percent || 0;
+      document.getElementById('pct').textContent = pct.toFixed(1) + '%';
+      document.getElementById('bar').style.width = Math.min(100, pct) + '%';
+      document.getElementById('area').textContent = `${(s.mowed_area_m2 || 0).toFixed(2)} / ${(s.reachable_area_m2 || 0).toFixed(2)} m²`;
+      document.getElementById('cells').textContent = `${s.mowed_cells || 0} / ${s.reachable_cells || 0}`;
+      document.getElementById('dist').textContent = `${(s.total_distance_m || 0).toFixed(2)} m`;
+      document.getElementById('state').textContent = s.state || 'UNKNOWN';
+      const bladeEl = document.getElementById('blade');
+      bladeEl.textContent = s.blade ? 'ON' : 'OFF';
+      bladeEl.className = 'badge' + (s.blade ? ' on' : '');
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const g = data.grid;
+      if (!g || g.w === 0 || g.h === 0) return;
+
+      const pad = 24;
+      const scale = Math.min((canvas.width - 2 * pad) / (g.w * g.res), (canvas.height - 2 * pad) / (g.h * g.res));
+      const offX = (canvas.width - g.w * g.res * scale) / 2;
+      const offY = (canvas.height - g.h * g.res * scale) / 2;
+      const toPx = (wx, wy) => [
+        offX + (wx - g.ox) * scale,
+        canvas.height - (offY + (wy - g.oy) * scale),
+      ];
+
+      const cellPx = Math.max(1, g.res * scale);
+      for (let r = 0; r < g.h; r++) {
+        for (let c = 0; c < g.w; c++) {
+          const val = g.data[r * g.w + c];
+          if (val === -1) continue;
+          if (val === 50) ctx.fillStyle = '#22c55e';
+          else if (val === 100) ctx.fillStyle = '#0f172a';
+          else ctx.fillStyle = '#cbd5e1';
+          const px = offX + c * g.res * scale;
+          const py = canvas.height - (offY + (r + 1) * g.res * scale);
+          ctx.fillRect(px, py, cellPx + 0.5, cellPx + 0.5);
+        }
+      }
+
+      if (data.plan && data.plan.length > 1) {
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        data.plan.forEach((pt, idx) => {
+          const [px, py] = toPx(pt[0], pt[1]);
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.stroke();
+      }
+
+      if (data.robot) {
+        const [rx, ry, yaw] = data.robot;
+        const [px, py] = toPx(rx, ry);
+        ctx.save();
+        ctx.translate(px, py);
+        ctx.rotate(-yaw);
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.arc(0, 0, Math.max(6, 0.15 * scale), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(Math.max(10, 0.22 * scale), 0);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    async function poll() {
+      try {
+        const res = await fetch('/api/state');
+        if (res.ok) draw(await res.json());
+      } catch (e) {}
+      setTimeout(poll, 400);
+    }
+    poll();
+  </script>
+</body>
+</html>
